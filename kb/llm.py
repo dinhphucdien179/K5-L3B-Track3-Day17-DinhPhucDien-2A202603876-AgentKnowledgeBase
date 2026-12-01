@@ -31,6 +31,15 @@ _lock = threading.Lock()
 _cache: dict[str, dict] | None = None
 
 
+class ProviderError(RuntimeError):
+    """Provider failure safe to include in benchmark output."""
+
+    def __init__(self, provider: str, exc: Exception, status: int | None):
+        self.status_code = status
+        detail = f" (HTTP {status})" if status is not None else ""
+        super().__init__(f"{provider}: {type(exc).__name__}{detail}")
+
+
 @dataclass
 class Usage:
     """Running token/latency totals. Reset per question by the benchmark.
@@ -253,10 +262,14 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
             text, tin, tout = fn(model, system, prompt, max_tokens)
             break
         except Exception as exc:  # retry transient errors with backoff
-            if attempt == 3 or provider == "stub":
+            if provider == "stub":
                 raise
+            status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+            permanent = isinstance(status, int) and 400 <= status < 500 and status not in (408, 409, 429)
+            if permanent or attempt == 3:
+                raise ProviderError(provider, exc, status if isinstance(status, int) else None) from None
             wait = 2 ** attempt * 3
-            print(f"  [llm] {type(exc).__name__}: {str(exc)[:120]} -> retry in {wait}s")
+            print(f"  [llm] {type(exc).__name__} (status {getattr(exc, 'status_code', 'unknown')}) -> retry in {wait}s")
             time.sleep(wait)
     sec = time.time() - t0
     u.seconds += sec

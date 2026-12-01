@@ -63,8 +63,17 @@ class BM25:
                                          / (tf(q,D) + k1 * (1 - b + b * |D| / avgdl))
         Tokens missing from the vocabulary contribute 0.
         """
-        # Part 2 — TODO: implement the BM25 formula above
-        raise NotImplementedError("TODO(Part 2): implement the BM25 formula above")
+        scores = [0.0] * len(self.docs)
+        terms = sorted(set(query).intersection(self.idf))
+        if not terms:
+            return scores
+        for i, tf in enumerate(self.tf):
+            norm = self.k1 * (1 - self.b + self.b * self.len[i] / self.avgdl)
+            for term in terms:
+                freq = tf[term]
+                if freq:
+                    scores[i] += self.idf[term] * freq * (self.k1 + 1) / (freq + norm)
+        return scores
 
     def top(self, query: list[str], k: int) -> list[tuple[int, float]]:
         s = self.scores(query)
@@ -77,8 +86,11 @@ def rrf(rankings: list[list[int]], k: int = 60) -> list[tuple[int, float]]:
 
     Returns [(id, fused_score)] sorted by score, highest first. Rank starts at 1.
     """
-    # Part 2 — TODO: sum 1/(k+rank) over the lists
-    raise NotImplementedError("TODO(Part 2): sum 1/(k+rank) over the lists")
+    scores = Counter()
+    for ranking in rankings:
+        for rank, doc in enumerate(dict.fromkeys(ranking), start=1):
+            scores[doc] += 1 / (k + rank)
+    return scores.most_common()
 
 
 # ------------------------------------------------------------------ embeddings (optional)
@@ -109,8 +121,10 @@ class Retriever:
     def __init__(self, chunks: list[dict], use_embeddings: bool | None = None):
         self.chunks = chunks
         self.bm25 = BM25([tokenize(c["text"]) for c in chunks])
-        use = bool(config.EMBED_MODEL) if use_embeddings is None else use_embeddings
-        self.vectors = _embed([c["text"] for c in chunks]) if use else None
+        if use_embeddings is None:
+            provider = os.getenv("LLM_PROVIDER", config.LLM_PROVIDER).lower()
+            use_embeddings = bool(config.EMBED_MODEL) and provider != "stub"
+        self.vectors = _embed([c["text"] for c in chunks]) if use_embeddings else None
 
     def search(self, query: str, k: int = 5) -> list[dict]:
         bm = [i for i, _ in self.bm25.top(tokenize(query), k * 4)]

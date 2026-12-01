@@ -20,6 +20,7 @@ import argparse
 import json
 import re
 from collections import Counter, defaultdict
+from itertools import combinations
 
 import networkx as nx
 
@@ -82,17 +83,62 @@ def deterministic_layer(g: nx.MultiDiGraph, pages: list[dict]) -> None:
     Edge attributes: relation, layer="deterministic", source=<page slug or "api">.
     Only add NEXT / LINKS_TO edges to pages that exist in `pages`.
     """
-    # Part 5 — TODO: nodes + IN_SECTION, NEXT, LINKS_TO, MENTIONS, MEMBER_OF
-    raise NotImplementedError("TODO(Part 5): nodes + IN_SECTION, NEXT, LINKS_TO, MENTIONS, MEMBER_OF")
+    known = {p["slug"] for p in pages}
+    for p in pages:
+        slug, section = p["slug"], p["section"]
+        node = f"page:{slug}"
+        g.add_node(node, type="Page", label=p["title"], title=p["title"], section=section)
+        g.add_node(f"section:{section}", type="Section", label=section)
+        attrs = {"layer": "deterministic", "source": slug}
+        g.add_edge(node, f"section:{section}", key="IN_SECTION", relation="IN_SECTION", **attrs)
+        for relation, targets in (("NEXT", [p.get("next")]), ("LINKS_TO", p.get("links", []))):
+            for target in targets:
+                if target in known:
+                    g.add_edge(node, f"page:{target}", key=relation, relation=relation, **attrs)
+        for symbol in p.get("symbols", []):
+            sym = f"sym:{symbol}"
+            g.add_node(sym, type="Symbol", label=symbol)
+            g.add_edge(node, sym, key="MENTIONS", relation="MENTIONS", **attrs)
+            obj, dot, _ = symbol.partition(".")
+            if dot:
+                g.add_node(f"obj:{obj}", type="Object", label=obj)
+                g.add_edge(sym, f"obj:{obj}", key="MEMBER_OF", relation="MEMBER_OF",
+                           layer="deterministic", source="api")
 
 
 # ------------------------------------------------------------------ (b) layer
+def _extract_with_counts(page: dict) -> tuple[list[dict], Counter]:
+    prompt = f"Page: {page['title']} [{page['slug']}]\n\n{page['markdown']}"
+    reply = llm.chat(prompt, system=EXTRACT_SYSTEM, tier="strong", max_tokens=3200)
+    candidates = llm.parse_json(reply)
+    counts = Counter()
+    valid = []
+    if not isinstance(candidates, list):
+        counts["unparseable_pages"] += 1
+        return valid, counts
+    for triple in candidates:
+        counts["candidates"] += 1
+        if not isinstance(triple, dict):
+            counts["ontology"] += 1
+            continue
+        fields = ("head", "head_type", "relation", "tail", "tail_type")
+        if (not all(isinstance(triple.get(k), str) and triple[k].strip() for k in fields)
+                or triple["head_type"] not in ENTITY_TYPES or triple["tail_type"] not in ENTITY_TYPES
+                or triple["relation"] not in RELATIONS):
+            counts["ontology"] += 1
+            continue
+        quote = triple.get("evidence")
+        if not isinstance(quote, str) or not evidence_ok(quote, page["markdown"]):
+            counts["evidence"] += 1
+            continue
+        valid.append({**{k: triple[k].strip() for k in fields}, "evidence": quote.strip(), "source": page["slug"]})
+    return valid, counts
+
+
 def extract_triples(page: dict) -> list[dict]:
-    """Call the strong model with EXTRACT_SYSTEM on one page and return only VALID triples:
-    relation in RELATIONS, non-empty head/tail, evidence_ok(...) True. Unknown types become
-    "Feature". Add "source": page slug to every triple."""
-    # Part 5 — TODO: prompt, parse a JSON array, validate against the ontology + evidence
-    raise NotImplementedError("TODO(Part 5): prompt, parse a JSON array, validate against the ontology + evidence")
+    """Return triples whose endpoints, relation and evidence satisfy the extraction contract."""
+    triples, _ = _extract_with_counts(page)
+    return triples
 
 
 def llm_layer(g: nx.MultiDiGraph, pages: list[dict]) -> list[dict]:
@@ -105,15 +151,19 @@ def llm_layer(g: nx.MultiDiGraph, pages: list[dict]) -> list[dict]:
             if (config.OUT / "triples_done.json").exists() else set(cached)
     else:
         done = set()
+    counts_file = config.OUT / "triple_counts.json"
+    counts = json.loads(counts_file.read_text()) if counts_file.exists() else {}
     todo = [p for p in pages if p["slug"] not in done]
     if todo:
         print(f"  extracting triples from {len(todo)} pages with {config.WORKERS} workers ...")
         with TRIPLE_FILE.open("a") as f:
-            for page, triples in zip(todo, llm.imap(extract_triples, todo)):
+            for page, (triples, validation) in zip(todo, llm.imap(_extract_with_counts, todo)):
                 cached[page["slug"]] = triples
+                counts[page["slug"]] = dict(validation)
                 done.add(page["slug"])
                 for t in triples:
                     f.write(json.dumps(t, ensure_ascii=False) + "\n")
+        counts_file.write_text(json.dumps(counts))
         (config.OUT / "triples_done.json").write_text(json.dumps(sorted(done)))
     symbols = {canon(d["label"]): n for n, d in g.nodes(data=True) if d.get("type") == "Symbol"}
     triples = [t for p in pages for t in cached.get(p["slug"], [])]
@@ -138,8 +188,24 @@ def derived_layer(g: nx.MultiDiGraph, min_shared: int = 2) -> None:
         neighbours; attribute weight = number shared.
     Use layer="derived".
     """
-    # Part 5 — TODO: MENTIONED_IN from llm edges, RELATED from shared neighbours
-    raise NotImplementedError("TODO(Part 5): MENTIONED_IN from llm edges, RELATED from shared neighbours")
+    concepts = defaultdict(set)
+    mentions = set()
+    for u, v, edge in g.edges(data=True):
+        if edge["relation"] == "MENTIONS":
+            concepts[u].add(v)
+        if edge["layer"] == "llm":
+            page = "page:" + edge["source"]
+            concepts[page].update((u, v))
+            mentions.update(((u, page), (v, page)))
+    for entity, page in sorted(mentions):
+        g.add_edge(entity, page, key="MENTIONED_IN", relation="MENTIONED_IN",
+                   source=page.removeprefix("page:"), layer="derived")
+    for a, b in combinations(sorted(concepts), 2):
+        shared = len(concepts[a] & concepts[b])
+        if shared >= min_shared:
+            for src, dst in ((a, b), (b, a)):
+                g.add_edge(src, dst, key="RELATED", relation="RELATED",
+                           layer="derived", source="derived", weight=shared)
 
 
 # --------------------------------------------------------- stretch: similar layer

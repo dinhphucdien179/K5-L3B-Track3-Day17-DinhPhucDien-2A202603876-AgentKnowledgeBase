@@ -13,6 +13,7 @@ Every chunk is a dict:
 from __future__ import annotations
 
 import re
+import textwrap
 
 from .crawl import load_pages
 
@@ -45,8 +46,67 @@ def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
         most ~max_chars, each piece keeping the same breadcrumb.
       * Chunk text = breadcrumb + "\\n\\n" + body. Use _chunk() to build the dict.
     """
-    # Part 2 — TODO: walk the lines, track the heading path, flush a chunk per section
-    raise NotImplementedError("TODO(Part 2): walk the lines, track the heading path, flush a chunk per section")
+    if max_chars < 1:
+        raise ValueError("max_chars must be positive")
+    chunks, path, paragraphs = [], [], []
+    length = 0
+
+    def flush() -> None:
+        nonlocal length
+        if paragraphs:
+            crumb = " > ".join([page["title"], *(name for _, name in path)])
+            body = "\n\n".join(paragraphs)
+            chunks.append(_chunk(page, len(chunks), crumb, crumb + "\n\n" + body))
+            paragraphs.clear()
+            length = 0
+
+    for level, block in _blocks(page["markdown"]):
+        if level:
+            flush()
+            while path and path[-1][0] >= level:
+                path.pop()
+            if level > 1:
+                path.append((level, block))
+            continue
+        pieces = [block]
+        if len(block) > max_chars and not _FENCE.match(block.lstrip()):
+            pieces = textwrap.wrap(block, width=max_chars, replace_whitespace=False)
+        for piece in pieces:
+            if paragraphs and length + 2 + len(piece) > max_chars:
+                flush()
+            length += len(piece) + (2 if paragraphs else 0)
+            paragraphs.append(piece)
+    flush()
+    return chunks
+
+
+def _blocks(markdown: str):
+    """Yield (heading level, title) or (0, paragraph/code block) in reading order."""
+    lines = []
+    fence = ""
+    for line in markdown.splitlines():
+        if fence:
+            lines.append(line)
+            if re.fullmatch(re.escape(fence) + r"`*\s*", line.strip()):
+                yield 0, "\n".join(lines)
+                lines = []
+                fence = ""
+            continue
+        heading = _HEADING.match(line)
+        marker = re.match(r"^(`{3,})", line.lstrip())
+        if heading or marker or not line.strip():
+            if lines:
+                yield 0, "\n".join(lines).strip()
+                lines = []
+            if heading:
+                yield len(heading[1]), heading[2].strip()
+            elif marker:
+                fence = marker[1]
+                lines = [line]
+        else:
+            lines.append(line)
+    if lines:
+        yield 0, "\n".join(lines).strip()
 
 
 def _chunk(page: dict, i: int, breadcrumb: str, text: str) -> dict:
